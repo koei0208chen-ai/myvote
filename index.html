@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>班級作品投票系統</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, updateDoc, increment, arrayUnion } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- 1. Firebase 配置 (請在此替換您的設定) ---
+        // 如果沒有設定，系統將處於唯讀或本地模擬模式
+        const firebaseConfig = {
+            apiKey: "",
+            authDomain: "",
+            projectId: "",
+            storageBucket: "",
+            messagingSenderId: "",
+            appId: ""
+        };
+
+        // 初始化 Firebase (如果 apiKey 為空則跳過，僅供預覽)
+        let db, auth, appId;
+        const isFirebaseReady = firebaseConfig.apiKey !== "";
+
+        if (isFirebaseReady) {
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+            appId = "classroom-vote-v1";
+        }
+
+        // --- React-like State Management ---
+        window.state = {
+            view: 'home', // 'home', 'student-vote', 'admin-panel', 'admin-results'
+            selectedClass: null,
+            classes: {}, // { '701': [{id, title, imgUrl, votes}] }
+            userVotes: {}, // Local history for limits
+            loading: true
+        };
+
+        function render() {
+            const appDiv = document.getElementById('app');
+            const { view, selectedClass, classes } = window.state;
+
+            if (view === 'home') {
+                appDiv.innerHTML = renderHome();
+            } else if (view === 'student-vote') {
+                appDiv.innerHTML = renderStudentVote();
+            } else if (view === 'admin-panel') {
+                appDiv.innerHTML = renderAdminPanel();
+            } else if (view === 'admin-results') {
+                appDiv.innerHTML = renderAdminResults();
+            }
+        }
+
+        // --- Components ---
+
+        function renderHome() {
+            return `
+                <div class="min-h-screen flex flex-col items-center justify-center bg-gray-50 p-4">
+                    <h1 class="text-4xl font-bold text-blue-600 mb-8">班級作品投票系統</h1>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6 w-full max-w-2xl">
+                        <button onclick="changeView('student-vote')" class="p-8 bg-white shadow-lg rounded-2xl border-2 border-blue-100 hover:border-blue-500 transition-all text-center">
+                            <div class="text-5xl mb-4">🗳️</div>
+                            <span class="text-xl font-bold text-gray-700">我是學生，我要投票</span>
+                        </button>
+                        <button onclick="promptAdmin()" class="p-8 bg-white shadow-lg rounded-2xl border-2 border-purple-100 hover:border-purple-500 transition-all text-center">
+                            <div class="text-5xl mb-4">👨‍🏫</div>
+                            <span class="text-xl font-bold text-gray-700">管理端 (教師專用)</span>
+                        </button>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderStudentVote() {
+            if (!window.state.selectedClass) {
+                const classList = Object.keys(window.state.classes);
+                return `
+                    <div class="min-h-screen bg-gray-50 p-6">
+                        <button onclick="changeView('home')" class="mb-6 text-blue-600 hover:underline">← 返回首頁</button>
+                        <h2 class="text-2xl font-bold mb-6 text-center">請選擇您的班級</h2>
+                        <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4 max-w-4xl mx-auto">
+                            ${classList.length > 0 ? classList.map(c => `
+                                <button onclick="selectClass('${c}')" class="bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:bg-blue-50 hover:border-blue-300 font-bold text-lg">
+                                    ${c} 班
+                                </button>
+                            `).join('') : '<p class="col-span-full text-center text-gray-500">目前沒有進行中的投票</p>'}
+                        </div>
+                    </div>
+                `;
+            }
+
+            const currentClassWorks = window.state.classes[window.state.selectedClass] || [];
+            const myVotes = getLocalVotes(window.state.selectedClass);
+            const votesLeft = 2 - myVotes.length;
+
+            return `
+                <div class="min-h-screen bg-gray-50 p-6">
+                    <div class="max-w-6xl mx-auto">
+                        <div class="flex justify-between items-center mb-8">
+                            <div>
+                                <h2 class="text-3xl font-bold text-gray-800">${window.state.selectedClass} 班作品展示</h2>
+                                <p class="text-gray-600 mt-2">您還有 <span class="font-bold text-blue-600">${votesLeft}</span> 票可以投 (每作品限一票)</p>
+                            </div>
+                            <button onclick="window.state.selectedClass = null; render();" class="bg-gray-200 px-4 py-2 rounded-lg">切換班級</button>
+                        </div>
+                        
+                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8">
+                            ${currentClassWorks.map(work => {
+                                const hasVoted = myVotes.includes(work.id);
+                                return `
+                                    <div class="bg-white rounded-2xl shadow-md overflow-hidden border border-gray-100 flex flex-col">
+                                        <div class="aspect-video bg-gray-200">
+                                            <img src="${work.imgUrl}" alt="${work.title}" class="w-full h-full object-cover" onerror="this.src='https://via.placeholder.com/400x225?text=作品圖片'">
+                                        </div>
+                                        <div class="p-5 flex-grow">
+                                            <h3 class="text-xl font-bold text-gray-800 mb-4">${work.title}</h3>
+                                            <button 
+                                                onclick="voteForWork('${work.id}')"
+                                                ${(hasVoted || votesLeft === 0) ? 'disabled' : ''}
+                                                class="w-full py-3 rounded-xl font-bold transition-all ${
+                                                    hasVoted 
+                                                    ? 'bg-green-100 text-green-700 cursor-default' 
+                                                    : (votesLeft === 0 ? 'bg-gray-100 text-gray-400 cursor-not-allowed' : 'bg-blue-600 text-white hover:bg-blue-700 shadow-md active:scale-95')
+                                                }"
+                                            >
+                                                ${hasVoted ? '✓ 已投此作品' : (votesLeft === 0 ? '票數已用完' : '投給他')}
+                                            </button>
+                                        </div>
+                                    </div>
+                                `;
+                            }).join('')}
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderAdminPanel() {
+            return `
+                <div class="min-h-screen bg-gray-100 p-6">
+                    <div class="max-w-4xl mx-auto">
+                        <div class="flex justify-between items-center mb-8">
+                            <h2 class="text-3xl font-bold">管理端 - 作品上傳</h2>
+                            <div class="space-x-4">
+                                <button onclick="changeView('admin-results')" class="bg-green-600 text-white px-4 py-2 rounded-lg font-bold">查看統計結果</button>
+                                <button onclick="changeView('home')" class="text-gray-600">回首頁</button>
+                            </div>
+                        </div>
+
+                        <div class="bg-white p-6 rounded-2xl shadow-sm mb-8">
+                            <h3 class="font-bold text-xl mb-4">新增/編輯班級作品</h3>
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">班級名稱 (例如: 701)</label>
+                                    <input type="text" id="adminClass" class="w-full border rounded-lg p-2 focus:ring-2 focus:ring-blue-500" placeholder="701">
+                                </div>
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">作品名稱</label>
+                                    <input type="text" id="adminTitle" class="w-full border rounded-lg p-2" placeholder="某某人的作業">
+                                </div>
+                                <div class="md:col-span-2">
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">圖片連結 (GitHub URL)</label>
+                                    <input type="text" id="adminImg" class="w-full border rounded-lg p-2" placeholder="https://raw.githubusercontent.com/user/repo/main/images/work.jpg">
+                                    <p class="text-xs text-gray-500 mt-1">請將圖片上傳至 GitHub 後，複製「Raw」路徑貼於此處。</p>
+                                </div>
+                            </div>
+                            <button onclick="saveWork()" class="mt-4 bg-blue-600 text-white px-6 py-2 rounded-lg font-bold w-full md:w-auto">新增作品</button>
+                        </div>
+
+                        <div class="space-y-4">
+                            ${Object.entries(window.state.classes).map(([className, works]) => `
+                                <div class="bg-white p-4 rounded-xl shadow-sm border-l-4 border-blue-500">
+                                    <div class="flex justify-between items-center mb-2">
+                                        <h4 class="font-bold text-lg">${className} 班 (${works.length} 個作品)</h4>
+                                        <button onclick="deleteClass('${className}')" class="text-red-500 text-sm">刪除全班</button>
+                                    </div>
+                                    <div class="text-sm text-gray-600">
+                                        ${works.map(w => `<div class="flex justify-between py-1 border-b"><span>${w.title}</span> <button onclick="deleteWork('${className}', '${w.id}')" class="text-red-400">× 刪除</button></div>`).join('')}
+                                    </div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderAdminResults() {
+            return `
+                <div class="min-h-screen bg-white p-6">
+                    <div class="max-w-5xl mx-auto text-center">
+                        <div class="flex justify-between items-center mb-8">
+                            <h2 class="text-3xl font-bold">即時投票結果統計</h2>
+                            <button onclick="changeView('admin-panel')" class="bg-blue-600 text-white px-4 py-2 rounded-lg">回管理頁面</button>
+                        </div>
+                        <div class="grid grid-cols-1 gap-12">
+                            ${Object.keys(window.state.classes).map(className => `
+                                <div class="bg-gray-50 p-6 rounded-2xl">
+                                    <h3 class="text-xl font-bold mb-4">${className} 班 統計圖</h3>
+                                    <canvas id="chart-${className}" height="100"></canvas>
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        // --- Logic ---
+
+        window.changeView = (v) => {
+            window.state.view = v;
+            render();
+            if (v === 'admin-results') {
+                setTimeout(renderCharts, 100);
+            }
+        };
+
+        window.promptAdmin = () => {
+            const pw = prompt("請輸入管理員密碼:");
+            if (pw === "teacher888") { // 簡易密碼
+                changeView('admin-panel');
+            } else {
+                alert("密碼錯誤");
+            }
+        };
+
+        window.selectClass = (c) => {
+            window.state.selectedClass = c;
+            render();
+        };
+
+        window.saveWork = async () => {
+            const className = document.getElementById('adminClass').value.trim();
+            const title = document.getElementById('adminTitle').value.trim();
+            const imgUrl = document.getElementById('adminImg').value.trim();
+
+            if (!className || !title || !imgUrl) return alert("請填寫所有欄位");
+
+            const newWork = {
+                id: Date.now().toString(),
+                title,
+                imgUrl,
+                votes: 0
+            };
+
+            if (!window.state.classes[className]) window.state.classes[className] = [];
+            window.state.classes[className].push(newWork);
+
+            await syncToFirebase();
+            render();
+            alert("新增成功！");
+            document.getElementById('adminTitle').value = "";
+            document.getElementById('adminImg').value = "";
+        };
+
+        window.deleteWork = async (className, id) => {
+            if (!confirm("確定刪除此作品？")) return;
+            window.state.classes[className] = window.state.classes[className].filter(w => w.id !== id);
+            await syncToFirebase();
+            render();
+        };
+
+        window.deleteClass = async (className) => {
+            if (!confirm("確定刪除整班？所有投票數據也會消失！")) return;
+            delete window.state.classes[className];
+            await syncToFirebase();
+            render();
+        };
+
+        window.voteForWork = async (workId) => {
+            const className = window.state.selectedClass;
+            const myVotes = getLocalVotes(className);
+
+            if (myVotes.length >= 2) return alert("每人只能投兩票喔！");
+            if (myVotes.includes(workId)) return alert("不能重複投同一個作品！");
+
+            // Update local memory
+            const works = window.state.classes[className];
+            const workIndex = works.findIndex(w => w.id === workId);
+            if (workIndex > -1) {
+                works[workIndex].votes += 1;
+                
+                // Update local storage to prevent duplicate voting on this computer
+                myVotes.push(workId);
+                localStorage.setItem(`votes_${className}`, JSON.stringify(myVotes));
+                
+                await syncToFirebase();
+                render();
+                alert("投票成功！");
+            }
+        };
+
+        function getLocalVotes(className) {
+            return JSON.parse(localStorage.getItem(`votes_${className}`) || "[]");
+        }
+
+        async function syncToFirebase() {
+            if (!isFirebaseReady) {
+                localStorage.setItem('local_mock_db', JSON.stringify(window.state.classes));
+                return;
+            }
+            try {
+                await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'vote_system'), {
+                    classes: window.state.classes
+                });
+            } catch (e) { console.error("Firebase Sync Error", e); }
+        }
+
+        function renderCharts() {
+            Object.entries(window.state.classes).forEach(([className, works]) => {
+                const ctx = document.getElementById(`chart-${className}`);
+                if (!ctx) return;
+                
+                new Chart(ctx, {
+                    type: 'bar',
+                    data: {
+                        labels: works.map(w => w.title),
+                        datasets: [{
+                            label: '得票數',
+                            data: works.map(w => w.votes),
+                            backgroundColor: 'rgba(59, 130, 246, 0.6)',
+                            borderColor: 'rgb(59, 130, 246)',
+                            borderWidth: 1,
+                            borderRadius: 8
+                        }]
+                    },
+                    options: {
+                        scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } },
+                        responsive: true,
+                        maintainAspectRatio: false
+                    }
+                });
+            });
+        }
+
+        // --- Init ---
+        window.onload = async () => {
+            if (isFirebaseReady) {
+                const initAuth = async () => {
+                    await signInAnonymously(auth);
+                };
+                await initAuth();
+
+                // Real-time listener
+                onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', 'vote_system'), (snap) => {
+                    if (snap.exists()) {
+                        window.state.classes = snap.data().classes || {};
+                        render();
+                    }
+                });
+            } else {
+                // Fallback to local storage for testing
+                const mock = localStorage.getItem('local_mock_db');
+                if (mock) window.state.classes = JSON.parse(mock);
+                render();
+            }
+        };
+
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;700&display=swap');
+        body { font-family: 'Noto Sans TC', sans-serif; }
+    </style>
+</head>
+<body>
+    <div id="app">
+        <div class="flex items-center justify-center h-screen">
+            <p class="text-xl animate-pulse">載入中...</p>
+        </div>
+    </div>
+</body>
+</html>
